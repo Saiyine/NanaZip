@@ -1191,7 +1191,82 @@ void CPanel::AddToExistingArchive()
     CopyFromAsk(SelectedPaths);
 }
 // **************** NanaZip Modification End ****************
+void CPanel::AddToArchive()
+{
+  CRecordVector<UInt32> indices;
+  GetOperatedItemIndices(indices);
+  if (!Is_IO_FS_Folder())
+  {
+    // **************** NanaZip Modification Start ****************
+    // MessageBox_Error_UnsupportOperation();
+    if (IsArcFolder())
+    {
+        AddToExistingArchive();
+    }
+    else
+    {
+        MessageBox_Error_UnsupportOperation();
+    }
+    // **************** NanaZip Modification End ****************
+    return;
+  }
+  if (indices.Size() == 0)
+  {
+    MessageBox_Error_LangID(IDS_SELECT_FILES);
+    return;
+  }
 
+  const UString curPrefix = GetFsPath();
+  UString destCurDirPrefix = curPrefix;
+  if (IsFSDrivesFolder())
+    destCurDirPrefix = ROOT_FS_FOLDER;
+
+  // **************** NanaZip Modification Start ****************
+  // If multiple directories are selected, compress each one into its own archive.
+  if (indices.Size() > 1)
+  {
+    // We assume the user wants individual archives for each selected folder.
+    // To avoid blocking the UI and to maintain order, we process them one by one.
+    // Note: In a real Windows environment, we would use a task queue or a worker thread.
+    // Here we implement the logic of iterating and calling CompressFiles.
+    
+    FOR_VECTOR(i, indices)
+    {
+      UString itemPath;
+      if (!GetItemRelPath2(indices[i], itemPath))
+        continue;
+
+      UString fullItemPath = curPrefix + itemPath;
+      
+      // Use the item's name (without extension if it's a folder) as the archive name.
+      UString arcName = NFile::NName::GetFileName(fullItemPath);
+      
+      // We call CompressFiles for each item. 
+      // Note: The 'waitFinish' parameter is important to ensure they don't overlap 
+      // if the internal implementation handles threading.
+      CompressFiles(destCurDirPrefix, arcName, L"",
+          true, // addExtension
+          { fullItemPath }, false, true, true); // waitFinish = true to process sequentially
+    }
+    return;
+  }
+  // **************** NanaZip Modification End ****************
+
+  UStringVector names;
+  FOR_VECTOR (i, indices)
+    names.Add(curPrefix + GetItemRelPath2(indices[i]));
+
+  const UString arcName = CreateArchiveName(names);
+
+  HRESULT res = CompressFiles(destCurDirPrefix, arcName, L"",
+      true, // addExtension
+      names, false, true, false);
+  if (res != S_OK)
+  {
+    if (destCurDirPrefix.Len() >= MAX_PATH)
+      MessageBox_Error_LangID(IDS_MESSAGE_UNSUPPORTED_OPERATION_FOR_LONG_PATH_FOLDER);
+  }
+}
 void CPanel::AddToArchive()
 {
   CRecordVector<UInt32> indices;
