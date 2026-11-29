@@ -1,5 +1,60 @@
 ﻿# ![NanaZip](Assets/NanaZip.png) NanaZip
 
+> # 🚨🚨🚨 WARNING: THIS FORK IS A **VIBECODED** PROJECT 🚨🚨🚨
+>
+> **This repository is *not* the original NanaZip.** It is a personal,
+> educational fork in which the changes were written with an AI coding
+> agent ("vibecoding"): the code was generated and pushed **without
+> professional code review**, and the new feature has **not** been built
+> or tested in a real Windows environment.
+>
+> ⚠️ **Do not use this fork for anything important.** It may not compile,
+> may contain bugs, or may introduce security problems.
+>
+> **For daily use, please use the original projects instead:**
+>
+> | Original project | Link |
+> | --- | --- |
+> | NanaZip (the project this fork is based on) | https://github.com/M2Team/NanaZip |
+> | 7-Zip (the upstream archiver) | https://www.7-zip.org |
+>
+> This fork exists to experiment with a vibecoding workflow. Use it at
+> your own risk.
+
+---
+
+## Differences from the original project
+
+This fork is based on [M2Team/NanaZip](https://github.com/M2Team/NanaZip)
+(which is itself a fork of 7-Zip). Besides the changes listed below, the
+`main` branch of this fork tracks the `main` branch of the original
+project, so everything else (features, codecs, translations, build system)
+is exactly the same.
+
+### 1. Individual archives for multiple selected items (GUI)
+
+When you select **multiple items** in the file manager window and run the
+**"Add to archive"** (Compress) command, this fork creates **one separate
+archive per selected item** — each archive is named after its item and
+stored next to it — instead of putting everything into a single archive.
+
+Implementation details:
+
+- The per-item jobs are queued to a **background worker thread** (FIFO
+  task queue), so the user interface stays responsive.
+- Archives are created **sequentially, in selection order**; each one
+  shows its own progress dialog (the usual NanaZip/7-Zip "7zG" dialog).
+- The archive name follows the same rules the original app uses for a
+  single item (the item's extension is removed for files, and alternate
+  data stream suffixes are removed).
+- When you close the application, the archive currently being created
+  always finishes; the still-queued items are dropped.
+
+All of these changes are contained in
+`NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/FileManager/Panel.cpp`.
+
+---
+
 [![GitHub Actions Build Status](https://github.com/M2Team/NanaZip/actions/workflows/BuildBinaries.yml/badge.svg?branch=master&event=push)](https://github.com/M2Team/NanaZip/actions/workflows/BuildBinaries.yml?query=event%3Apush+branch%3Amaster)
 [![Total Downloads](https://img.shields.io/github/downloads/M2Team/NanaZip/total)](https://github.com/M2Team/NanaZip/releases)
 [![Rating](https://img.shields.io/endpoint?url=https%3A%2F%2Fmicrosoft-store-badge.fly.dev%2Fapi%2Frating%3FstoreId%3D9N8G7TSCL18R%26market%3DUS&style=flat&color=brightgreen)](https://www.microsoft.com/store/productId/9N8G7TSCL18R)
