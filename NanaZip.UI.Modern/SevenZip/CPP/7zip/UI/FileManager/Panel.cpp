@@ -41,6 +41,7 @@
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Input.h>
+#include <deque>
 #include <vector>
 // Note: All HWND should belong to the same main window thread.
 extern std::vector<HWND> g_K7ControlList;
@@ -1191,6 +1192,146 @@ void CPanel::AddToExistingArchive()
     CopyFromAsk(SelectedPaths);
 }
 // **************** NanaZip Modification End ****************
+// **************** NanaZip Modification Start ****************
+// Background worker that processes multi-selection compression tasks
+// (one archive per selected item) sequentially, without blocking the
+// user interface thread. On app exit the pending tasks are dropped;
+// the in-flight task always runs to completion.
+
+struct CMultiCompressTask
+{
+  UString destDirPrefix;
+  UString arcName;
+  UString fullItemPath;
+};
+
+class CMultiCompressWorker
+{
+  NWindows::NSynchronization::CCriticalSection _crit;
+  std::deque<CMultiCompressTask> _tasks;
+  NWindows::NSynchronization::CAutoResetEvent _event;
+  bool _threadRunning;
+  NWindows::CThread _thread;
+
+  static THREAD_FUNC_DECL WorkerThread(LPVOID param);
+
+public:
+  CMultiCompressWorker(): _threadRunning(false)
+  {
+    if (_event.Create() != S_OK)
+      throw 9387174;
+  }
+
+  // Must be called from the UI thread.
+  void Push(const CMultiCompressTask &task)
+  {
+    bool needStart = false;
+    {
+      NWindows::NSynchronization::CCriticalSectionLock lock(_crit);
+      _tasks.push_back(task);
+      needStart = !_threadRunning;
+    }
+    if (needStart)
+    {
+      if (_thread.Create(WorkerThread, this) != 0)
+        throw 9387175;
+      // The thread is tracked by g_ExitEventLauncher, so on app exit
+      // the worker is woken up and waited for.
+      const ::CThread h = _thread.Detach();
+      g_ExitEventLauncher._threads.Add(h);
+      g_ExitEventLauncher._numActiveThreads++;
+    }
+    _event.Set();
+  }
+};
+
+THREAD_FUNC_DECL CMultiCompressWorker::WorkerThread(LPVOID param)
+{
+  CMultiCompressWorker *worker = static_cast<CMultiCompressWorker *>(param);
+  {
+    NWindows::NSynchronization::CCriticalSectionLock lock(worker->_crit);
+    worker->_threadRunning = true;
+  }
+  for (;;)
+  {
+    CMultiCompressTask task;
+    bool haveTask = false;
+    {
+      NWindows::NSynchronization::CCriticalSectionLock lock(worker->_crit);
+      // The exit event is a manual-reset event set by CExitEventLauncher::Exit().
+      if (::WaitForSingleObject(g_ExitEventLauncher._exitEvent, 0) == WAIT_OBJECT_0)
+      {
+        // App is exiting: drop the pending tasks and finish the thread.
+        worker->_tasks.clear();
+        worker->_threadRunning = false;
+        break;
+      }
+      if (!worker->_tasks.empty())
+      {
+        task = worker->_tasks.front();
+        worker->_tasks.pop_front();
+        haveTask = true;
+      }
+    }
+    if (haveTask)
+    {
+      UStringVector names;
+      names.Add(task.fullItemPath);
+      CompressFiles(task.destDirPrefix, task.arcName, L"",
+          true,  // addExtension
+          names,
+          false, // email
+          true,  // showDialog
+          true); // waitFinish: tasks are processed sequentially
+      continue;
+    }
+    // No pending tasks: wait for a new one or for the app exit event.
+    const HANDLE handles[] = { (HANDLE)worker->_event, (HANDLE)g_ExitEventLauncher._exitEvent };
+    const DWORD waitRes = ::WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, INFINITE);
+    if (waitRes == WAIT_FAILED)
+    {
+      NWindows::NSynchronization::CCriticalSectionLock lock(worker->_crit);
+      worker->_threadRunning = false;
+      break;
+    }
+  }
+  return 0;
+}
+
+static CMultiCompressWorker g_MultiCompressWorker;
+
+// Returns the archive name for a single item with the relative path
+// 'itemRelPath', mimicking what CreateArchiveName() produces for a
+// single item: the alternate data stream suffix is removed and, for
+// files, the extension is removed.
+static UString GetMultiCompressArcName(const UString &itemRelPath, bool isFolder)
+{
+  UString name = itemRelPath;
+
+  // Remove the alternate data stream name if present ("file.txt:stream").
+  const int colonPos = name.Find(L':');
+  if (colonPos > 1)
+    name.Delete((unsigned)colonPos);
+
+  // Remove the trailing path separator (e.g. "C:\" in the drives folder).
+  const int sepPos = name.ReverseFind_PathSepar();
+  if (sepPos >= 0 && (unsigned)sepPos == name.Len() - 1)
+    name.DeleteBack();
+
+  if (!isFolder)
+  {
+    const int dotPos = name.ReverseFind_Dot();
+    if (dotPos > 0)
+    {
+      const UString name2 = name.Left((unsigned)dotPos);
+      if (name2.ReverseFind_Dot() < 0)
+        name = name2;
+    }
+  }
+  return name;
+}
+// **************** NanaZip Modification End ****************
+
 void CPanel::AddToArchive()
 {
   CRecordVector<UInt32> indices;
@@ -1222,31 +1363,23 @@ void CPanel::AddToArchive()
     destCurDirPrefix = ROOT_FS_FOLDER;
 
   // **************** NanaZip Modification Start ****************
-  // If multiple directories are selected, compress each one into its own archive.
+  // If multiple items are selected, create one archive per item.
+  // The tasks are queued to a background worker thread, so the UI
+  // is not blocked; the archives are created sequentially, in the
+  // selection order.
   if (indices.Size() > 1)
   {
-    // We assume the user wants individual archives for each selected folder.
-    // To avoid blocking the UI and to maintain order, we process them one by one.
-    // Note: In a real Windows environment, we would use a task queue or a worker thread.
-    // Here we implement the logic of iterating and calling CompressFiles.
-    
     FOR_VECTOR(i, indices)
     {
-      UString itemPath;
-      if (!GetItemRelPath2(indices[i], itemPath))
+      const UString itemRelPath = GetItemRelPath2(indices[i]);
+      if (itemRelPath.IsEmpty())
         continue;
 
-      UString fullItemPath = curPrefix + itemPath;
-      
-      // Use the item's name (without extension if it's a folder) as the archive name.
-      UString arcName = NFile::NName::GetFileName(fullItemPath);
-      
-      // We call CompressFiles for each item. 
-      // Note: The 'waitFinish' parameter is important to ensure they don't overlap 
-      // if the internal implementation handles threading.
-      CompressFiles(destCurDirPrefix, arcName, L"",
-          true, // addExtension
-          { fullItemPath }, false, true, true); // waitFinish = true to process sequentially
+      CMultiCompressTask task;
+      task.destDirPrefix = destCurDirPrefix;
+      task.arcName = GetMultiCompressArcName(itemRelPath, IsItem_Folder(indices[i]));
+      task.fullItemPath = curPrefix + itemRelPath;
+      g_MultiCompressWorker.Push(task);
     }
     return;
   }
@@ -1266,52 +1399,6 @@ void CPanel::AddToArchive()
     if (destCurDirPrefix.Len() >= MAX_PATH)
       MessageBox_Error_LangID(IDS_MESSAGE_UNSUPPORTED_OPERATION_FOR_LONG_PATH_FOLDER);
   }
-}
-void CPanel::AddToArchive()
-{
-  CRecordVector<UInt32> indices;
-  GetOperatedItemIndices(indices);
-  if (!Is_IO_FS_Folder())
-  {
-    // **************** NanaZip Modification Start ****************
-    // MessageBox_Error_UnsupportOperation();
-    if (IsArcFolder())
-    {
-        AddToExistingArchive();
-    }
-    else
-    {
-        MessageBox_Error_UnsupportOperation();
-    }
-    // **************** NanaZip Modification End ****************
-    return;
-  }
-  if (indices.Size() == 0)
-  {
-    MessageBox_Error_LangID(IDS_SELECT_FILES);
-    return;
-  }
-  UStringVector names;
-
-  const UString curPrefix = GetFsPath();
-  UString destCurDirPrefix = curPrefix;
-  if (IsFSDrivesFolder())
-    destCurDirPrefix = ROOT_FS_FOLDER;
-
-  FOR_VECTOR (i, indices)
-    names.Add(curPrefix + GetItemRelPath2(indices[i]));
-
-  const UString arcName = CreateArchiveName(names);
-
-  HRESULT res = CompressFiles(destCurDirPrefix, arcName, L"",
-      true, // addExtension
-      names, false, true, false);
-  if (res != S_OK)
-  {
-    if (destCurDirPrefix.Len() >= MAX_PATH)
-      MessageBox_Error_LangID(IDS_MESSAGE_UNSUPPORTED_OPERATION_FOR_LONG_PATH_FOLDER);
-  }
-  // KillSelection();
 }
 
 // function from ContextMenu.cpp
