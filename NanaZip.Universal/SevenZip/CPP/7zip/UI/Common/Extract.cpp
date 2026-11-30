@@ -646,6 +646,112 @@ HRESULT Extract(
         extractCallback, faeCallback, ecs,
         errorMessage, packProcessed))
 
+    // **************** NanaZip Modification Start ****************
+    // Tarball auto-unwrap:
+    // Some formats (gzip, xz, bzip2, zstd, lzma, ...) expose their
+    // payload as a single item named "*.tar" (for example "demo.tar"
+    // inside "demo.tar.gz"). A plain extraction then leaves that
+    // intermediate .tar file on disk. If the archive contains exactly
+    // one such item, extract the tar contents directly into the
+    // output directory and delete the intermediate .tar file, so the
+    // user gets the final files without a second manual step.
+    if (!options.StdInMode
+        && !options.StdOutMode
+        && !options.TestMode
+        && wildcardCensor.AreAllAllowed()
+        && !options.ExcludeDirItems
+        && !options.ExcludeFileItems
+        && arcLink.Arcs.Size() == 1
+        && arcLink.VolumePaths.Size() == 0
+        && arc.FormatIndex >= 0
+        && !StringsAreEqualNoCase_Ascii(codecs->Formats[(unsigned)arc.FormatIndex].Name, "tar"))
+    {
+      UInt32 numItems = 0;
+      if (SUCCEEDED(arc.Archive->GetNumberOfItems(&numItems)) && numItems == 1)
+      {
+        CReadArcItem item;
+        if (SUCCEEDED(arc.GetItem(0, item)) && !item.MainIsDir)
+        {
+          const UString &itemPath =
+            #ifdef SUPPORT_ALT_STREAMS
+              item.MainPath;
+            #else
+              item.Path;
+            #endif
+          if (itemPath.Find(L'/') == -1
+              && itemPath.Find(L'\\') == -1
+              && itemPath.Len() >= 4
+              && itemPath.Mid(itemPath.Len() - 4).CompareNoCase(L".tar") == 0)
+          {
+            FString tarPath = ecs->OutDir;
+            if (tarPath.Len() > 0
+                && tarPath.Back() != L'\\' && tarPath.Back() != L'/')
+              tarPath += STRING_PATH_SEPARATOR;
+            tarPath += us2fs(itemPath);
+
+            NFind::CFileInfo fiTar;
+            if (fiTar.Find_FollowLink(tarPath) && !fiTar.IsDir())
+            {
+              CObjectVector<COpenType> tarTypes;
+              if (ParseOpenTypes(*codecs, "tar", tarTypes))
+              {
+                CArchiveLink tarArcLink;
+                COpenOptions tarOp;
+                tarOp.codecs = codecs;
+                #ifndef Z7_SFX
+                tarOp.props = NULL;
+                #endif
+                tarOp.types = &tarTypes;
+                tarOp.excludedFormats = &excludedFormats;
+                tarOp.stream = NULL;
+                tarOp.stdInMode = false;
+                tarOp.filePath = fs2us(tarPath);
+
+                HRESULT tarRes = tarArcLink.Open_Strict(tarOp, openCallback);
+                if (tarRes == S_OK && tarArcLink.Arcs.Size() == 1)
+                {
+                  CExtractOptions tarOptions = options;
+                  tarOptions.OutputDir = ecs->OutDir;
+                  tarOptions.OutDirMode = NExtractOutDirMode::k_Direct;
+                  // the tar contents go directly into the output directory
+                  tarOptions.SmartExtract.Val = false;
+                  tarOptions.ElimDup.Val = false;
+
+                  UString tarErrorMessage;
+                  UInt64 tarPackProcessed;
+                  ecs->InitBeforeNewArchive();
+                  tarRes = DecompressArchive(
+                      codecs,
+                      tarArcLink,
+                      fiTar.Size,
+                      wildcardCensor,
+                      tarOptions,
+                      calcCrc,
+                      extractCallback, faeCallback, ecs,
+                      tarErrorMessage, tarPackProcessed);
+                  // If the inner tar could not be opened/extracted, the
+                  // intermediate .tar file is kept, as before.
+                  if (tarRes == S_OK && tarErrorMessage.IsEmpty())
+                  {
+                    if (NFile::NDir::DeleteFileAlways(tarPath))
+                    {
+                      // the .tar file itself was deleted: correct the
+                      // accumulated counters of the final result
+                      if (ecs->NumFiles > 0)
+                        ecs->NumFiles--;
+                      if (ecs->UnpackSize > fiTar.Size)
+                        ecs->UnpackSize -= fiTar.Size;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    // **************** NanaZip Modification End ****************
+
     if (!options.StdInMode)
       packProcessed = fi.Size + arcLink.VolumesSize;
     totalPackProcessed += packProcessed;
